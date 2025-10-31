@@ -2,6 +2,8 @@
 #09/29/2025
 #Nayeli Duckworth
 
+install.packages("tidyverse")
+library(tidyverse)
 if (!requireNamespace("BiocManager", quietly = TRUE))
 install.packages("BiocManager")
 BiocManager::install(version = '3.21', force = TRUE)
@@ -24,8 +26,6 @@ library(phyloseq)
 #I need to decompress my fastq.gz files into fastq files 
 install.packages("R.utils")
 library(R.utils)
-install.packages("tidyverse")
-library(tidyverse)
 library(Biostrings); packageVersion("Biostrings")
 library(phyloseq)   # for sample_data()
 library(dplyr)
@@ -33,6 +33,7 @@ library(tidyr)
 library(scales)
 install.packages("microbiome")
 library(microbiome)
+library(ggrepel)
 library(scales)
 
 #confirm we are in the right place that contains our fastq files
@@ -148,157 +149,115 @@ head(taxa.print)
 #not possible to make unambiguous species assignments from subsegments of the 16S gene, and because there is surprisingly little coverage of the indigenous mouse gut microbiota in reference databases.
 #First type of Group comparison will be between the "Controls" (which are Pre-Treatment controls and JZl, and Post-Treatment Controls), and JZL which are only post-treatment JZL
 
-# Converting my mapping file into a useable format for phyloseq
-# 1) path to mapping file (update if different)
+# 1) Read mapping file robustly
 map.path <- "~/Documents/Nayeli/Analysis/MappingFile.txt"
-# 2) read the file robustly (handles header that may start with '#')
 map_raw <- read.table(map.path,
                       header = TRUE,
                       sep = "",
                       stringsAsFactors = FALSE,
-                      comment.char = "",    # don't treat '#' as comment in header
+                      comment.char = "",
                       strip.white = TRUE)
-# if header has a leading '#', remove it from the column name
-names(map_raw) <- sub("^#", "", names(map_raw))
-# quick check
-print(colnames(map_raw))
-head(map_raw)
-# Assuming your data frame is called map_raw
-colnames(map_raw)[colnames(map_raw) == "X.SampleID"] <- "SampleID"
-# Check the result
-colnames(map_raw)
-head(map_raw)
 
-# Ensure SampleID column exists and is character
+# Remove leading '#' in column names if present
+colnames(map_raw) <- sub("^#", "", colnames(map_raw))
+
+# If the mapping file used X.SampleID, rename to SampleID
+if("X.SampleID" %in% colnames(map_raw)) {
+  colnames(map_raw)[colnames(map_raw) == "X.SampleID"] <- "SampleID"
+}
+
+# Ensure we have SampleID and Group columns
+if(!all(c("SampleID", "Group") %in% colnames(map_raw))) {
+  stop("Mapping file must contain columns named 'SampleID' and 'Group'. Colnames found: ",
+       paste(colnames(map_raw), collapse = ", "))
+}
+
+# Make SampleID character and set rownames to SampleID for easy subsetting
 map_raw$SampleID <- as.character(map_raw$SampleID)
-
-# Set rownames to SampleID so later code that uses rownames(map_raw) will work
 rownames(map_raw) <- map_raw$SampleID
 
-# Quick check: print first few SampleIDs and dimensions
-message("map_raw read: rows=", nrow(map_raw), " cols=", ncol(map_raw))
-print(head(map_raw$SampleID, 10))
+message("Read mapping file: rows=", nrow(map_raw), " cols=", ncol(map_raw))
+message("SampleID examples from mapping file: ", paste(head(map_raw$SampleID, 8), collapse = ", "))
 
-#Now do seqtab.nochim filtering
+# 2) Filter seqtab.nochim to keep sample numeric IDs 13:24
+if(!exists("seqtab.nochim")) stop("seqtab.nochim not found. Load it before running this block.")
+
+# Backup (safe)
 seqtab.nochim_backup <- seqtab.nochim
 
-# 1) extract leading numeric sample ID from rownames robustly
-sample_names <- rownames(seqtab.nochim)
-sample_nums <- as.integer(sub("^([0-9]+).*", "\\1", sample_names))
+# Extract numeric sample id from rownames (robust)
+orig_sample_names <- rownames(seqtab.nochim)
+sample_nums <- as.integer(sub("^([0-9]+).*", "\\1", orig_sample_names))
 
-# 2) define IDs to remove
-remove_ids <- c(1:12, 25:36)
+# Define keep IDs (explicit)
+keep_ids <- 13:24
 
-# 3) find which rows to remove (by numeric ID)
-rows_to_remove <- which(!is.na(sample_nums) & (sample_nums %in% remove_ids))
+# Logical mask for rows where numeric id is in keep_ids
+keep_mask <- !is.na(sample_nums) & (sample_nums %in% keep_ids)
+if(sum(keep_mask) == 0) stop("No seqtab.nochim samples matched numeric IDs 13:24. Check rowname formats in seqtab.nochim.")
 
-# 4) perform removal and reorder remaining rows numerically
-keep_mask <- !( !is.na(sample_nums) & (sample_nums %in% remove_ids) )
+# Subset and reorder numerically by the extracted numeric IDs
 seqtab.nochim_filtered <- seqtab.nochim[keep_mask, , drop = FALSE]
-
-# recompute numeric IDs for kept rows and order
-kept_sample_names <- rownames(seqtab.nochim_filtered)
-kept_sample_nums <- as.integer(sub("^([0-9]+).*", "\\1", kept_sample_names))
-ord <- order(kept_sample_nums, na.last = TRUE)
+filtered_names <- rownames(seqtab.nochim_filtered)
+filtered_nums <- as.integer(sub("^([0-9]+).*","\\1", filtered_names))
+ord <- order(filtered_nums, na.last = TRUE)
 seqtab.nochim_filtered <- seqtab.nochim_filtered[ord, , drop = FALSE]
-rownames(seqtab.nochim_filtered) <- kept_sample_names[ord]
 
-# 5) overwrite seqtab.nochim with filtered version (or assign to new name if you prefer)
-seqtab.nochim <- seqtab.nochim_filtered
+# Normalize the sample rownames to be exactly the numeric IDs as character (so they match mapping SampleID)
+new_sample_ids <- as.character(as.integer(sub("^([0-9]+).*","\\1", rownames(seqtab.nochim_filtered))))
+rownames(seqtab.nochim_filtered) <- new_sample_ids
 
-# 6) attempt to update common metadata objects (map_raw, samdf, map) if they exist
-#    This keeps metadata in sync with seqtab.nochim.
-updated_meta_names <- character(0)
+message("seqtab.nochim filtered: kept ", nrow(seqtab.nochim_filtered), " samples. New sample IDs (examples): ",
+        paste(head(rownames(seqtab.nochim_filtered), 8), collapse = ", "))
 
-if(exists("map_raw") && is.data.frame(map_raw) && !is.null(rownames(map_raw))) {
-  map_raw <- map_raw[rownames(map_raw) %in% rownames(seqtab.nochim), , drop = FALSE]
-  map_raw <- map_raw[order(as.integer(sub("^([0-9]+).*","\\1", rownames(map_raw))), na.last=TRUE), , drop = FALSE]
-  updated_meta_names <- c(updated_meta_names, "map_raw")
+# 3) Sync map_raw to seqtab.nochim_filtered (keep and reorder)
+common_samples <- intersect(rownames(seqtab.nochim_filtered), rownames(map_raw))
+if(length(common_samples) == 0) {
+  stop("No common sample names between filtered seqtab.nochim and mapping file. Check naming conventions.")
 }
-if(exists("samdf") && is.data.frame(samdf) && !is.null(rownames(samdf))) {
-  samdf <- samdf[rownames(samdf) %in% rownames(seqtab.nochim), , drop = FALSE]
-  samdf <- samdf[order(as.integer(sub("^([0-9]+).*","\\1", rownames(samdf))), na.last=TRUE), , drop = FALSE]
-  updated_meta_names <- c(updated_meta_names, "samdf")
-}
-if(exists("map") && inherits(map, "sample_data")) {
-  # convert to data.frame, filter, reorder, then convert back
-  sdf <- as.data.frame(map)
-  sdf <- sdf[rownames(sdf) %in% rownames(seqtab.nochim), , drop = FALSE]
-  ord_sdf <- order(as.integer(sub("^([0-9]+).*","\\1", rownames(sdf))), na.last=TRUE)
-  sdf <- sdf[ord_sdf, , drop = FALSE]
-  map <- sample_data(sdf)
-  updated_meta_names <- c(updated_meta_names, "map (sample_data)")
-}
+# Subset mapping to only the common ones and reorder to match seqtab.nochim_filtered
+map_filtered <- map_raw[common_samples, , drop = FALSE]
+map_filtered <- map_filtered[rownames(seqtab.nochim_filtered), , drop = FALSE]  # ensure same order
 
-# 7) diagnostics / confirmations
-message("Removal complete.")
-message("Samples remaining (count): ", nrow(seqtab.nochim))
-message("Remaining sample numeric IDs (in order):")
-print(as.integer(sub("^([0-9]+).*","\\1", rownames(seqtab.nochim))))
+message("Mapping rows after sync: ", nrow(map_filtered), ". Groups present: ", paste(names(table(map_filtered$Group)), collapse = ", "))
 
-if(length(updated_meta_names) > 0) {
-  message("Updated metadata objects: ", paste(unique(updated_meta_names), collapse = ", "))
+# 4) Build samdf (data.frame) for phyloseq
+# Ensure Group column present
+if(!"Group" %in% colnames(map_filtered)) stop("map_filtered missing 'Group' column after sync.")
+samdf <- data.frame(Group = map_filtered$Group, stringsAsFactors = FALSE)
+rownames(samdf) <- rownames(map_filtered)
+
+# Quick checks: samples match
+if(!all(rownames(samdf) == rownames(seqtab.nochim_filtered))) {
+  stop("After syncing, sample names/order still do not match between samdf and seqtab.nochim_filtered.")
+}
+message("samdf built and matches seqtab.nochim_filtered: n=", nrow(samdf))
+
+# 5) (Optional) If your seqtab.nochim_filtered rownames earlier had suffixes and you prefer the original full names in map,
+#    you can keep a mapping vector. We already used numeric IDs to sync; that's robust.
+
+# 6) Build phyloseq object
+# Ensure taxa object exists and matches columns of seqtab.nochim_filtered (ASV names)
+if(!exists("taxa")) {
+  warning("taxa object not found. Building phyloseq without tax_table (you can add it later if available).")
+  ps <- phyloseq(otu_table(seqtab.nochim_filtered, taxa_are_rows = FALSE),
+                 sample_data(samdf))
 } else {
-  message("No metadata objects (map_raw/samdf/map) were found to update automatically.")
+  # If taxa rows are ASV sequence names that match column names of seqtab.nochim_backup,
+  # ensure columns of seqtab.nochim_filtered match rownames(taxa) or are columns already taxonomy-named.
+  ps <- phyloseq(otu_table(seqtab.nochim_filtered, taxa_are_rows = FALSE),
+                 sample_data(samdf),
+                 tax_table(as.matrix(taxa)))   # ensure taxa is a matrix
 }
 
-# If you want to revert to the original at any point, run:
-# seqtab.nochim <- seqtab.nochim_backup
-# (and restore metadata from backups if you made them)
+message("phyloseq object 'ps' created. Samples: ", nsamples(ps), ", taxa: ", ntaxa(ps))
 
+# 7) Final diagnostics (print small summaries)
+message("Sample groups (counts):")
+print(table(sample_data(ps)$Group))
+message("First few sample names in ps:")
+print(sample_names(ps)[1: min(10, nsamples(ps))])
 
-#now I need to modify the seqtab.nochim to change the sample names of it so they match my mapping file 
-# ensure SampleID is character for parsing
-sdf$SampleID <- as.character(sdf$SampleID)
-
-# Remove suffixes like "_F_filt.fastq.gz" from seqtab.nochim rownames
-rownames(seqtab.nochim_filtered) <- gsub("_F_filt\\.fastq\\.gz$", "", rownames(seqtab.nochim_filtered))
-#get sample names from sequence table
-samples.out <- rownames(seqtab.nochim_filtered)   # must exist already
-#remove samples from map_raw
-map_raw <- map_raw[!as.integer(sub("^([0-9]+).*","\\1", rownames(map_raw))) %in% 1:12, , drop = FALSE]
-
-## 2) build a minimal samdf from map_raw
-# map_raw must have columns SampleID and Group
-if(!all(c("SampleID", "Group") %in% colnames(map_raw))) {
-  stop("map_raw must contain columns named 'SampleID' and 'Group'. Check colnames(map_raw).")
-}
-
-# ensure SampleID is character
-map_raw$SampleID <- as.character(map_raw$SampleID)
-
-# Check
-head(rownames(seqtab.nochim_filtered))
-
-# create samdf with Group column and sampleIDs as rownames
-samdf <- data.frame(Group = map_raw$Group, stringsAsFactors = FALSE)
-rownames(samdf) <- map_raw$SampleID
-
-#build samdf:  set sensible defaults
-sdf <- as.data.frame(map_raw, stringsAsFactors = FALSE)
-
-## 3) reorder samdf to match seqtab.nochim row order
-# check all seqtab samples are present in mapping
-missing_in_map <- setdiff(samples.out, rownames(samdf))
-if(length(missing_in_map) > 0) {
-  stop("The following samples are in seqtab.nochim_filtered but not in your mapping file:\n",
-       paste(missing_in_map, collapse = ", "),
-       "\nMake sure mapping SampleIDs match the sample names in seqtab.nochim_filtered.")
-}
-
-# reorder (this also drops any extra mapping rows not present in seqtab)
-samdf <- samdf[samples.out, , drop = FALSE]
-
-## 4) inspect quickly
-head(samdf)
-all(rownames(samdf) == samples.out)   # should be TRUE
-
-## 5) build phyloseq object
-ps <- phyloseq(
-  otu_table(seqtab.nochim_filtered, taxa_are_rows = FALSE),
-  sample_data(samdf),
-  tax_table(taxa)   # make sure 'taxa' exists and has matching taxa names
-)
 
 ps  # print summary
 
@@ -327,35 +286,67 @@ plot_richness(
 # Control = gray, JZL = red
 # ---------------------------------------------
 
-library(phyloseq)
-library(ggplot2)
 
-p_alpha <- plot_richness(
-  ps,
-  x = "Group",
-  measures = c("Shannon", "Simpson"),
-  color = "Group"
-) +
-  geom_boxplot(aes(fill = Group), alpha = 0.3, color = "black", outlier.shape = NA) +
-  geom_jitter(width = 0.15, size = 3, alpha = 0.8) +
+# compute richness metrics (Shannon, Simpson) from ps
+rich_df <- phyloseq::estimate_richness(ps, measures = c("Shannon", "Simpson"))
+rich_df$Sample <- rownames(rich_df)
+
+
+# ensure a single Sample column (add only if missing)
+if(!"Sample" %in% colnames(rich_df)) {
+  rich_df$Sample <- rownames(rich_df)
+} else {
+  # if Sample exists, ensure there's no duplicate column names
+  if(sum(colnames(rich_df) == "Sample") > 1) {
+    stop("rich_df already contains multiple 'Sample' columns — please inspect rich_df column names.")
+  }
+}
+
+# build sample metadata frame robustly and ensure single Sample column
+sdat <- as.data.frame(sample_data(ps))
+if(!"Sample" %in% colnames(sdat)) sdat$Sample <- rownames(sdat)
+if(sum(colnames(sdat) == "Sample") > 1) stop("sample metadata has duplicate 'Sample' column names; fix before joining.")
+
+# pivot richness to long format and join to metadata
+plot_df <- rich_df %>%
+  select(Sample, any_of(c("Shannon", "Simpson"))) %>%   # pick only Sample + metrics (avoid duplicating other cols)
+  pivot_longer(cols = c("Shannon", "Simpson"), names_to = "Metric", values_to = "Value") %>%
+  left_join(sdat, by = "Sample")
+
+# quick sanity checks
+if(any(duplicated(plot_df$Sample))) message("Note: plot_df contains duplicated Sample rows (expected after pivot_longer across metrics).")
+if(!"Group" %in% colnames(plot_df)) stop("After join, 'Group' column is missing from plot_df. Check sample_data(ps).")
+
+
+# ensure Group is a factor with desired order
+plot_df$Group <- factor(plot_df$Group, levels = c("Control", "JZL"))
+
+# Plot: boxplot (no outliers drawn) + jittered sample points (one per sample)
+p_alpha <- ggplot(plot_df, aes(x = Group, y = Value, color = Group)) +
+  geom_boxplot(aes(fill = Group), alpha = 0.25, color = "black", outlier.shape = NA, width = 0.6) +
+  geom_jitter(aes(color = Group), width = 0.15, height = 0, size = 3, alpha = 0.9) +
+  facet_wrap(~ Metric, scales = "free_y") +
   scale_color_manual(values = c("Control" = "grey30", "JZL" = "#D73027")) +
   scale_fill_manual(values  = c("Control" = "grey60", "JZL" = "#FC4E2A")) +
   theme_bw(base_size = 14) +
-  labs(
-    title = "Alpha Diversity (Shannon & Simpson)",
-    x = "Group",
-    y = "Diversity Index"
-  ) +
+  labs(title = "Alpha Diversity (Shannon & Simpson)",
+       x = "Group",
+       y = "Diversity index") +
   theme(
     axis.title = element_text(size = 14, face = "bold"),
     axis.text  = element_text(size = 12, color = "black"),
     plot.title = element_text(hjust = 0.5, size = 16, face = "bold"),
-    legend.position = "none",   # hide legend if only two groups
+    legend.position = "none",
     panel.grid.major = element_line(color = "gray70", linewidth = 0.4),
     panel.grid.minor = element_line(color = "gray85", linewidth = 0.3, linetype = "dotted")
   )
 
 print(p_alpha)
+
+# optional: save high-res
+ggsave("AlphaDiversity_points_boxplot.png", p_alpha, width = 7, height = 4.5, dpi = 600, bg = "white")
+# --------------------------------------------------------------------------------------------
+
 
 # Save high-resolution figure (optional)
 ggsave("AlphaDiversity_Shannon_Simpson_highquality.png", p_alpha,
@@ -366,9 +357,6 @@ ggsave("AlphaDiversity_Shannon_Simpson_highquality.png", p_alpha,
 # Control = gray, JZL = red
 # No box outlines (points only)
 # ---------------------------------------------
-
-library(phyloseq)
-library(ggplot2)
 
 p_alpha <- plot_richness(
   ps,
@@ -400,98 +388,212 @@ print(p_alpha)
 ggsave("AlphaDiversity_pointsOnly_highquality.png", p_alpha,
        width = 6, height = 5, dpi = 600, bg = "white")
 # ---------------------------------------------
+# -----------------------------------------------
+# Compute Shannon & Simpson alpha diversity t-tests
+# -----------------------------------------------
 
 
+# 1. Calculate alpha diversity measures
+alpha_df <- estimate_richness(ps, measures = c("Shannon", "Simpson"))
 
-# Transform data to proportions as appropriate for Bray-Curtis distances
-ps.prop <- transform_sample_counts(ps, function(otu) otu/sum(otu))
-ord.nmds.bray <- ordinate(ps.prop, method="NMDS", distance="bray")
-plot_ordination(ps.prop, ord.nmds.bray, color="Group", title="Bray NMDS")
+# Add group info from sample_data
+alpha_df$Sample <- rownames(alpha_df)
+meta_df <- as.data.frame(sample_data(ps))
+meta_df$Sample <- rownames(meta_df)
 
-#bray curtis with labels 
+# Merge to include group
+alpha_df <- left_join(alpha_df, meta_df, by = "Sample")
+
+# Check we have a Group column
+if(!"Group" %in% colnames(alpha_df)) stop("Group column not found in sample_data(ps).")
+
+# 2. Run unpaired t-tests for each metric
+# Ensure Group is a factor with two levels: Control and JZL
+alpha_df$Group <- factor(alpha_df$Group, levels = c("Control", "JZL"))
+
+# Shannon
+t_shannon <- t.test(Shannon ~ Group, data = alpha_df, var.equal = FALSE)  # Welch t-test
+# Simpson
+t_simpson <- t.test(Simpson ~ Group, data = alpha_df, var.equal = FALSE)
+
+# 3. Print results
+message("=== Shannon Diversity t-test ===")
+print(t_shannon)
+message("=== Simpson Diversity t-test ===")
+print(t_simpson)
+
+# 4. Optional: Make a tidy summary table
+t_results <- data.frame(
+  Metric = c("Shannon", "Simpson"),
+  t_statistic = c(t_shannon$statistic, t_simpson$statistic),
+  df = c(t_shannon$parameter, t_simpson$parameter),
+  p_value = c(t_shannon$p.value, t_simpson$p.value),
+  mean_Control = c(
+    mean(alpha_df$Shannon[alpha_df$Group == "Control"], na.rm = TRUE),
+    mean(alpha_df$Simpson[alpha_df$Group == "Control"], na.rm = TRUE)
+  ),
+  mean_JZL = c(
+    mean(alpha_df$Shannon[alpha_df$Group == "JZL"], na.rm = TRUE),
+    mean(alpha_df$Simpson[alpha_df$Group == "JZL"], na.rm = TRUE)
+  )
+)
+
+print(t_results)
+
+#Metric      t_statistic   df     p_value     mean_Control  mean_JZL
+#1 Shannon   -1.756263    9.86567 0.1099770    3.7546217    4.0427551
+#2 Simpson   -1.707033    7.16697 0.1305773    0.9459666    0.9633751
+
+
+# 1. Compute NMDS using Bray–Curtis distances on relative abundances
+# ---------- Fixed NMDS plotting block (copy-paste to replace your existing block) ----------
+
+# 1. Compute NMDS using Bray–Curtis distances on relative abundances
+ps.prop <- transform_sample_counts(ps, function(x) if(sum(x) > 0) x / sum(x) else x)
+ord.nmds.bray <- ordinate(ps.prop, method = "NMDS", distance = "bray")
+
+# Robust NMDS plot with explicit merge of sample metadata
 library(phyloseq)
-library(ggplot2)
-
-# optional but recommended: install ggrepel for nicer labels if you don't have it:
-# install.packages("ggrepel")
-# ---------------------------------------------
-# High-quality Bray–Curtis NMDS plot for paper
-# Control = gray, JZL = red
-# Thicker/darker gridlines, clear minimalist style
-# ---------------------------------------------
-
-library(phyloseq)
+library(vegan)    # for scores()
 library(ggplot2)
 if(requireNamespace("ggrepel", quietly = TRUE)) library(ggrepel)
 
-# 1. Compute NMDS using Bray–Curtis distances on relative abundances
-ps.prop <- transform_sample_counts(ps, function(x) x / sum(x))
+# 1) Compute NMDS on relative abundances
+ps.prop <- transform_sample_counts(ps, function(x) if(sum(x) > 0) x / sum(x) else x)
 ord.nmds.bray <- ordinate(ps.prop, method = "NMDS", distance = "bray")
 
-# 2. Base ordination plot (samples colored by Group)
-p <- plot_ordination(ps.prop, ord.nmds.bray, type = "samples", color = "Group") +
-  geom_point(aes(color = Group), size = 4, alpha = 0.9) +
-  stat_ellipse(aes(x = NMDS1, y = NMDS2, color = Group, fill = Group),
-               data = p$data,
-               geom = "polygon",
-               alpha = 0.2,
-               level = 0.95,
-               type = "t",
-               show.legend = FALSE) +
-  scale_color_manual(values = c("Control" = "grey30", "JZL" = "#D73027")) +
-  scale_fill_manual(values = c("Control" = "grey60", "JZL" = "#FC4E2A")) +
-  labs(title = "NMDS (Bray–Curtis distance)",
-       x = "NMDS1",
-       y = "NMDS2",
-       color = "Group") +
+# 2) Extract NMDS sample scores (works reliably for vegan::metaMDS objects)
+scores_mat <- vegan::scores(ord.nmds.bray, display = "sites")
+ord_df <- as.data.frame(scores_mat)
+ord_df$Sample <- rownames(ord_df)
+
+# 3) Extract sample metadata and ensure Sample column
+sd_df <- as.data.frame(sample_data(ps.prop))
+sd_df$Sample <- rownames(sd_df)
+
+# 4) Merge explicitly by Sample (preserves ordination order)
+merged <- merge(ord_df, sd_df, by = "Sample", all.x = TRUE, sort = FALSE)
+
+# 5) Diagnostics: check Group presence and try simple fixes if missing
+if(!"Group" %in% colnames(merged) || all(is.na(merged$Group))) {
+  message("Warning: 'Group' missing or all NA after merge. Attempting fixes...")
+  # trim whitespace if present
+  if("Group" %in% colnames(merged)) merged$Group <- trimws(as.character(merged$Group))
+  # try to fill from external samdf/map_raw by numeric ID if available
+  get_num <- function(x) as.integer(sub("^([0-9]+).*","\\1", x))
+  ord_nums <- get_num(merged$Sample)
+  filled <- FALSE
+  if(exists("samdf") && is.data.frame(samdf) && "Group" %in% colnames(samdf)) {
+    msg <- "Trying to match merged$Sample to rownames(samdf) by numeric ID..."
+    message(msg)
+    mm <- match(ord_nums, get_num(rownames(samdf)))
+    to_fill <- which(is.na(merged$Group) & !is.na(mm))
+    if(length(to_fill) > 0) {
+      merged$Group[to_fill] <- as.character(samdf[mm[to_fill], "Group"])
+      filled <- TRUE
+    }
+  }
+  if(!filled && exists("map_raw") && is.data.frame(map_raw) && "Group" %in% colnames(map_raw)) {
+    message("Trying numeric-ID match using map_raw...")
+    mm2 <- match(ord_nums, get_num(rownames(map_raw)))
+    to_fill2 <- which(is.na(merged$Group) & !is.na(mm2))
+    if(length(to_fill2) > 0) {
+      merged$Group[to_fill2] <- as.character(map_raw[mm2[to_fill2], "Group"])
+      filled <- TRUE
+    }
+  }
+  # fallback: assign by numeric ranges you specified earlier
+  if(any(is.na(merged$Group))) {
+    message("Applying numeric-ID fallback: 13-18 -> Control, 19-24 -> JZL for any remaining NA samples.")
+    merged$NumID <- ord_nums
+    merged$Group[merged$NumID >= 13 & merged$NumID <= 18] <- "Control"
+    merged$Group[merged$NumID >= 19 & merged$NumID <= 24] <- "JZL"
+  }
+}
+
+# Final check
+if(!"Group" %in% colnames(merged)) stop("Unable to find/create a 'Group' column for plotting. Inspect sample names and mapping.")
+message("Group distribution after merging/fixes:")
+print(table(merged$Group, useNA = "ifany"))
+
+# 6) Normalize and factor Group
+merged$Group <- as.character(merged$Group)
+merged$Group <- ifelse(tolower(merged$Group) %in% c("control","ctrl","pre"), "Control", merged$Group)
+merged$Group <- ifelse(tolower(merged$Group) %in% c("jzl","treat","post-jzl","postjzl"), "JZL", merged$Group)
+merged$Group <- factor(merged$Group, levels = c("Control", "JZL"))
+
+# 7) Plot (ggplot2) with filled ellipses
+p_nmds <- ggplot(merged, aes(x = NMDS1, y = NMDS2, color = Group, fill = Group)) +
+  geom_point(size = 4, alpha = 0.95) +
+  stat_ellipse(aes(group = Group), geom = "polygon", alpha = 0.18, level = 0.95, type = "t", show.legend = FALSE) +
+  scale_color_manual(values = c("Control" = "grey30", "JZL" = "#D73027"), na.value = "black") +
+  scale_fill_manual(values  = c("Control" = "grey60", "JZL" = "#FC4E2A"), na.value = "grey80") +
   theme_bw(base_size = 14) +
+  labs(title = "NMDS (Bray–Curtis distance)", x = "NMDS1", y = "NMDS2", color = "Group") +
   theme(
-    # Axis lines
-    axis.line = element_line(colour = "black", size = 0.8),
-    # Make background grid darker/thicker
-    panel.grid.major = element_line(color = "gray50", linewidth = 0.5),
-    panel.grid.minor = element_line(color = "gray65", linewidth = 0.4, linetype = "dotted"),
-    panel.background = element_rect(fill = "white", color = "black", linewidth = 0.8),
-    # Text & title tweaks for print clarity
-    axis.title = element_text(size = 14, face = "bold"),
-    axis.text = element_text(size = 12, color = "black"),
-    plot.title = element_text(hjust = 0.5, size = 16, face = "bold"),
-    legend.position = "top",
-    legend.title = element_text(size = 13, face = "bold"),
-    legend.text = element_text(size = 12)
+    axis.line = element_line(colour = "black", size = 1),
+    panel.grid.major = element_line(color = "gray50", linewidth = 0.8),
+    panel.grid.minor = element_line(color = "gray65", linewidth = 0.6, linetype = "dotted"),
+    panel.background = element_rect(fill = "white", color = "black", linewidth = 1),
+    axis.title = element_text(size = 28, face = "bold"),
+    axis.text = element_text(size = 24, color = "black"),
+    plot.title = element_text(hjust = 0.5, size = 18, face = "bold"),
+    legend.position = "top"
   )
+p_nmds <- p_nmds + theme(plot.margin = margin(10, 20, 10, 10))  # top, right, bottom, left in "pt"
+print(p_nmds)
 
-# Optional: add sample labels if space allows (comment out if too busy)
-# if("SampleID" %in% colnames(p$data)) {
-#   p <- p + ggrepel::geom_text_repel(aes(label = SampleID), size = 3.5)
-# }
+ggsave("BrayCurtis_NMDS_fixed.png", p_nmds, width = 6, height = 5, dpi = 600, bg = "white")
 
-# 3. Display the plot
-print(p)
-
-# 4. Save high-resolution version (for publication)
-ggsave("BrayCurtis_NMDS_highquality.png", p,
-       width = 6, height = 5, dpi = 600, bg = "white")
 
 # ---------------------------------------------
 
+#
+# 0. quick diagnostics (optional but helpful)
+message("Sample variables in ps (original):")
+print(sample_variables(ps))
+message("First rows of sample_data(ps):")
+print(head(as.data.frame(sample_data(ps)), 10))
 
-#bar plot 
-# Get the 20 most abundant taxa
+# 1. compute top taxa and prune, same as your block
 top20 <- names(sort(taxa_sums(ps), decreasing = TRUE))[1:20]
-
-# Convert counts to relative abundance
 ps.top20 <- transform_sample_counts(ps, function(OTU) OTU / sum(OTU))
-
-# Keep only those top 20 taxa
 ps.top20 <- prune_taxa(top20, ps.top20)
 
-#one bar per sample but colored by group
-plot_bar(ps.top20, x = "SampleID", fill = "Family") +
-  facet_wrap(~Group, scales = "free_x") +
-  theme_minimal() +
+# 2. Ensure the sample_data in ps.top20 has a SampleID column (derived from rownames)
+sd_top20 <- as.data.frame(sample_data(ps.top20))
+# if SampleID already exists but is different, overwrite with rownames to guarantee matching
+sd_top20$SampleID <- rownames(sd_top20)
+
+# put it back into the phyloseq object
+sample_data(ps.top20) <- sample_data(sd_top20)
+
+# 3. Quick check that Group exists too
+if(!"Group" %in% sample_variables(ps.top20)) {
+  stop("No 'Group' variable found in sample_data(ps.top20). Add Group to sample_data(ps) before plotting.")
+}
+message("Sample variables in ps.top20 (after adding SampleID):")
+print(sample_variables(ps.top20))
+message("SampleID examples: ", paste(head(sd_top20$SampleID, 8), collapse = ", "))
+
+# 4. Optional: reorder SampleID factor so facet ordering is reasonable (keeps sample order)
+#    This makes sample ordering consistent left-to-right within each facet.
+sample_order <- rownames(as.data.frame(sample_data(ps.top20)))   # numeric-like order
+sample_data(ps.top20)$SampleID <- factor(as.character(sample_data(ps.top20)$SampleID),
+                                         levels = sample_order)
+
+# 5. Now plot (one bar per sample, colored by Family; facet by Group)
+library(ggplot2)
+p_bar <- plot_bar(ps.top20, x = "SampleID", fill = "Family") +
+  facet_wrap(~ Group, scales = "free_x", nrow = 1) +
+  theme_minimal(base_size = 12) +
   labs(title = "Top 20 Taxa by Sample", x = "SampleID", y = "Relative Abundance") +
-  theme(axis.text.x = element_text(angle = 90, vjust = 0.5))
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size = 8),
+        legend.position = "right",
+        plot.title = element_text(hjust = 0.5))
+
+print(p_bar)
+
 ggsave("Top 20 Diff.png", ps.top20,
        width = 6, height = 5, dpi = 600, bg = "white")
 
@@ -888,7 +990,7 @@ p <- ggplot() +
   geom_point(data = df_long2,
              aes(x = RelAbund + pseudocount, y = Family, color = Group),
              position = position_jitterdodge(jitter.width = 0.10, dodge.width = 0.8),
-             size = 2, alpha = 0.9) +
+             size = 1, alpha = 0.9) +
   scale_fill_manual(values = c("Control" = "grey60", "JZL" = "tomato3")) +
   scale_color_manual(values = c("Control" = "grey20", "JZL" = "red3")) +
   theme_bw(base_size = 14) +
@@ -928,10 +1030,770 @@ ggsave("Top 20 Abundance 13-24.png", p,
        width = 8, height = 5, dpi = 600, bg = "white")
 
 
+#new method of finding difference. 
+# ---- Taxon-wise log-relative abundance + test (drop-in) ----
+# Requirements: seqtab_taxnamed_ordered exists (samples x taxa counts), and libraries below
+# ---- Taxon-wise log-relative abundance + Welch t-tests + plotting (fixed) ----
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(stats)
+
+# USER SETTINGS (adjust if needed)
+control_ids <- 13:18      # numeric sample IDs that define Controls
+jzl_ids     <- 19:24     # numeric sample IDs that define JZL
+pseudocount <- 1e-6      # tiny value to avoid log(0)
+top_n_plot  <- 20        # number of taxa to plot
+select_by   <- "abslog2fc" # "abundance" or "abslog2fc"
+
+# sanity
+if(!exists("seqtab_taxnamed_ordered")) stop("seqtab_taxnamed_ordered not found.")
+
+# 1) Relative abundance per sample
+mat <- as.matrix(seqtab_taxnamed_ordered)
+row_sums <- rowSums(mat)
+rel <- sweep(mat, 1, row_sums, FUN = "/")           # fractions (0..1)
+
+# 2) Log2 transform of relative abundance
+log_rel <- log2(rel + pseudocount)
+
+# 3) Long-format data.frame + Group assignment
+df_long <- as.data.frame(rel, check.names = FALSE) %>%
+  mutate(Sample = rownames(rel)) %>%
+  pivot_longer(cols = -Sample, names_to = "Taxon", values_to = "RelAbund")
+
+log_long <- as.data.frame(log_rel, check.names = FALSE) %>%
+  mutate(Sample = rownames(log_rel)) %>%
+  pivot_longer(cols = -Sample, names_to = "Taxon", values_to = "Log2Rel")
+
+df <- left_join(df_long, log_long, by = c("Sample","Taxon"))
+
+df <- df %>%
+  mutate(SampleNum = as.integer(sub("^([0-9]+).*","\\1", Sample)),
+         Group = case_when(
+           !is.na(SampleNum) & SampleNum %in% control_ids ~ "Control",
+           !is.na(SampleNum) & SampleNum %in% jzl_ids     ~ "JZL",
+           TRUE ~ NA_character_
+         )) %>%
+  filter(!is.na(Group))
+
+# 4) Summarize and run Welch t-tests on Log2Rel
+# permutation test function (two-sided, returns p-value)
+perm_test_mean_diff <- function(x, g, nperm = 5000, seed = NULL) {
+  if(!is.null(seed)) set.seed(seed)
+  obs_diff <- abs(mean(x[g == "JZL"], na.rm = TRUE) - mean(x[g == "Control"], na.rm = TRUE))
+  perm_diffs <- replicate(nperm, {
+    g_perm <- sample(g)
+    abs(mean(x[g_perm == "JZL"], na.rm = TRUE) - mean(x[g_perm == "Control"], na.rm = TRUE))
+  })
+  (sum(perm_diffs >= obs_diff, na.rm = TRUE) + 1) / (nperm + 1)  # +1 for inclusive p-value
+}
+
+taxa_list <- unique(df$Taxon)
+
+res_list <- lapply(taxa_list, function(tax) {
+  tmp <- df %>% filter(Taxon == tax)
+  mean_control <- mean(tmp$RelAbund[tmp$Group == "Control"], na.rm = TRUE)
+  mean_jzl     <- mean(tmp$RelAbund[tmp$Group == "JZL"], na.rm = TRUE)
+  log2fc <- log2((mean_jzl + pseudocount) / (mean_control + pseudocount))
+  
+  vals_control <- tmp$Log2Rel[tmp$Group == "Control"]
+  vals_jzl     <- tmp$Log2Rel[tmp$Group == "JZL"]
+  
+  n_control <- sum(!is.na(vals_control))
+  n_jzl     <- sum(!is.na(vals_jzl))
+  
+  p_val <- NA_real_
+  test_used <- NA_character_
+  note <- NA_character_
+  
+  # require at least 2 observations per group to test
+  if(n_control >= 2 && n_jzl >= 2) {
+    var_control <- stats::var(vals_control, na.rm = TRUE)
+    var_jzl     <- stats::var(vals_jzl, na.rm = TRUE)
+    
+    if(!is.na(var_control) && !is.na(var_jzl) && var_control > 0 && var_jzl > 0) {
+      # both groups have variance -> Welch t-test
+      t_res <- t.test(vals_jzl, vals_control, alternative = "two.sided", var.equal = FALSE)
+      p_val <- t_res$p.value
+      test_used <- "Welch t-test"
+    } else {
+      # one or both groups constant -> permutation fallback
+      p_val <- perm_test_mean_diff(x = tmp$Log2Rel, g = tmp$Group, nperm = 5000, seed = 2025)
+      test_used <- "permutation (mean diff)"
+      note <- "Variance zero in one or both groups; used permutation fallback"
+    }
+  } else {
+    note <- paste0("Insufficient samples: Control n=", n_control, ", JZL n=", n_jzl)
+  }
+  
+  data.frame(
+    Taxon = tax,
+    mean_Control = mean_control,
+    mean_JZL = mean_jzl,
+    log2FC = log2fc,
+    p_value = p_val,
+    test_used = test_used,
+    note = note,
+    stringsAsFactors = FALSE
+  )
+})
+
+res_df <- bind_rows(res_list)
+res_df <- res_df %>% mutate(FDR = p.adjust(p_value, method = "fdr")) %>% arrange(FDR)
+
+# quick look
+print(head(res_df, 12))
+
+# continue with plotting / writing out results_table as before
+results_table <- res_df %>% select(Taxon, mean_Control, mean_JZL, log2FC, p_value, FDR, test_used, note)
+write.csv(results_table, "taxa_group_diff_results_ttest_permutation.csv", row.names = FALSE)
 
 
+#Same thing, but at a family level now 
+
+# ---------- USER SETTINGS ----------
+control_ids <- 13:18      # numeric sample IDs that define Controls
+jzl_ids     <- 19:24      # numeric sample IDs that define JZL
+pseudocount <- 1e-6       # tiny value to avoid log(0)
+nperm_fallback <- 5000    # permutation replicates when variance = 0
+seed_for_perm <- 2025
+# -----------------------------------------------------------------------------------------------
+
+if(!exists("seqtab_taxnamed_ordered")) stop("seqtab_taxnamed_ordered not found in the environment.")
+
+# ---------- 0) helper: extract family from taxonomy string ----------
+extract_family <- function(taxstring) {
+  parts <- unlist(strsplit(as.character(taxstring), ";"))
+  parts <- trimws(parts)
+  # Family usually at index 5; fallback to last non-empty element
+  if(length(parts) >= 5 && nzchar(parts[5])) return(parts[5])
+  parts_nonempty <- parts[nzchar(parts)]
+  if(length(parts_nonempty) >= 1) return(tail(parts_nonempty, 1))
+  return("Unclassified")
+}
+
+# 1) Collapse ASV/full-taxon columns to Family
+tax_strings <- colnames(seqtab_taxnamed_ordered)
+families <- vapply(tax_strings, extract_family, FUN.VALUE = character(1), USE.NAMES = FALSE)
+
+# transpose and rowsum by family
+mat <- as.matrix(seqtab_taxnamed_ordered)   # samples x ASV-columns
+mat_t <- t(mat)                             # rows = ASV, cols = samples
+rownames(mat_t) <- families
+family_rowsum <- rowsum(mat_t, group = rownames(mat_t))   # rows = unique families
+fam_counts <- t(family_rowsum)              # samples x family
+
+# 2) Relative abundance per sample (samples x family)
+sample_totals <- rowSums(fam_counts)
+if(any(sample_totals == 0)) warning("Some samples have zero total counts at family level; relative abundance will be NaN for those rows.")
+fam_rel <- sweep(fam_counts, 1, sample_totals, FUN = "/")  # proportions 0..1
+
+# 3) Log2 transform (for tests)
+log_rel <- log2(fam_rel + pseudocount)
+
+# 4) Build long dataframe and assign Group from numeric sample IDs
+df_long <- as.data.frame(fam_rel, check.names = FALSE) %>%
+  mutate(Sample = rownames(fam_rel)) %>%
+  pivot_longer(cols = -Sample, names_to = "Family", values_to = "RelAbund")
+
+log_long <- as.data.frame(log_rel, check.names = FALSE) %>%
+  mutate(Sample = rownames(log_rel)) %>%
+  pivot_longer(cols = -Sample, names_to = "Family", values_to = "Log2Rel")
+
+df <- left_join(df_long, log_long, by = c("Sample", "Family"))
+
+df <- df %>%
+  mutate(SampleNum = as.integer(sub("^([0-9]+).*","\\1", Sample)),
+         Group = case_when(
+           !is.na(SampleNum) & SampleNum %in% control_ids ~ "Control",
+           !is.na(SampleNum) & SampleNum %in% jzl_ids     ~ "JZL",
+           TRUE ~ NA_character_
+         )) %>%
+  filter(!is.na(Group))
+
+# 5) permutation helper (two-sided absolute mean-diff)
+perm_test_mean_diff <- function(x, g, nperm = 5000, seed = NULL) {
+  if(!is.null(seed)) set.seed(seed)
+  obs_diff <- abs(mean(x[g == "JZL"], na.rm = TRUE) - mean(x[g == "Control"], na.rm = TRUE))
+  perm_diffs <- replicate(nperm, {
+    g_perm <- sample(g)
+    abs(mean(x[g_perm == "JZL"], na.rm = TRUE) - mean(x[g_perm == "Control"], na.rm = TRUE))
+  })
+  (sum(perm_diffs >= obs_diff, na.rm = TRUE) + 1) / (nperm + 1)
+}
+
+# 6) iterate families and run tests
+family_list <- sort(unique(df$Family))
+
+res_list <- lapply(family_list, function(fam) {
+  tmp <- df %>% filter(Family == fam)
+  mean_control <- mean(tmp$RelAbund[tmp$Group == "Control"], na.rm = TRUE)
+  mean_jzl     <- mean(tmp$RelAbund[tmp$Group == "JZL"], na.rm = TRUE)
+  log2fc <- log2((mean_jzl + pseudocount) / (mean_control + pseudocount))
+  
+  vals_control <- tmp$Log2Rel[tmp$Group == "Control"]
+  vals_jzl     <- tmp$Log2Rel[tmp$Group == "JZL"]
+  
+  n_control <- sum(!is.na(vals_control))
+  n_jzl     <- sum(!is.na(vals_jzl))
+  
+  p_val <- NA_real_
+  test_used <- NA_character_
+  note <- NA_character_
+  
+  # require at least 2 observations per group to test
+  if(n_control >= 2 && n_jzl >= 2) {
+    var_control <- stats::var(vals_control, na.rm = TRUE)
+    var_jzl     <- stats::var(vals_jzl, na.rm = TRUE)
+    
+    if(!is.na(var_control) && !is.na(var_jzl) && var_control > 0 && var_jzl > 0) {
+      # both groups have variance -> Welch t-test
+      t_res <- t.test(vals_jzl, vals_control, alternative = "two.sided", var.equal = FALSE)
+      p_val <- t_res$p.value
+      test_used <- "Welch t-test"
+    } else {
+      # one or both groups constant -> permutation fallback
+      p_val <- perm_test_mean_diff(x = tmp$Log2Rel, g = tmp$Group, nperm = nperm_fallback, seed = seed_for_perm)
+      test_used <- "permutation (mean diff)"
+      note <- "Variance zero in one or both groups; used permutation fallback"
+    }
+  } else {
+    note <- paste0("Insufficient samples: Control n=", n_control, ", JZL n=", n_jzl)
+  }
+  
+  data.frame(
+    Family = fam,
+    mean_Control = mean_control,
+    mean_JZL = mean_jzl,
+    log2FC = log2fc,
+    p_value = p_val,
+    test_used = test_used,
+    note = note,
+    stringsAsFactors = FALSE
+  )
+})
+
+res_df <- bind_rows(res_list)
+
+# 7) multiple testing correction and ordering
+res_df <- res_df %>% mutate(FDR = p.adjust(p_value, method = "fdr")) %>% arrange(FDR)
+
+# 8) final results table
+family_results_table <- res_df %>% select(Family, mean_Control, mean_JZL, log2FC, p_value, FDR, test_used, note)
+
+# 9) quick look and save
+message("Top results (first 12 rows):")
+print(head(family_results_table, 12))
+write.csv(family_results_table, "family_group_diff_results_ttest_permutation.csv", row.names = FALSE)
 
 ##########
+
+#Now we are going to try to make a plot with the differences between groups
+#I want to find a way to pull out those families with big differences between groups, no matter the abundance.
+
+#### Select top families by difference between Control (1:18) and JZL (19:24) ####
+
+
+# user options
+control_ids <- 13:18
+jzl_ids     <- 19:24
+top_n <- 20
+fill_cols  <- c("Control" = "grey60", "JZL" = "tomato3")
+point_cols <- c("Control" = "grey20", "JZL" = "red3")
+dodge_width <- 0.8
+
+# 0) sanity checks and (if needed) rebuild fam-level long table
+if(!exists("results_table") || !"Family" %in% colnames(results_table)) {
+  message("results_table not found or missing Family column. Rebuilding family-level relative abundance table from seqtab_taxnamed_ordered...")
+  if(!exists("seqtab_taxnamed_ordered")) stop("seqtab_taxnamed_ordered not found; cannot proceed.")
+  # extract family same as used to build results_table
+  extract_family <- function(taxstring) {
+    parts <- unlist(strsplit(as.character(taxstring), ";"))
+    parts <- trimws(parts)
+    if(length(parts) >= 5 && nzchar(parts[5])) return(parts[5])
+    parts_nonempty <- parts[nzchar(parts)]
+    if(length(parts_nonempty) >= 1) return(tail(parts_nonempty, 1))
+    return("Unclassified")
+  }
+  fams <- vapply(colnames(seqtab_taxnamed_ordered), extract_family, FUN.VALUE = character(1), USE.NAMES = FALSE)
+  mat <- as.matrix(seqtab_taxnamed_ordered)
+  mat_t <- t(mat); rownames(mat_t) <- fams
+  fam_counts <- t(rowsum(mat_t, group = rownames(mat_t)))
+  fam_rel <- sweep(fam_counts, 1, rowSums(fam_counts), FUN = "/")
+  df_long <- as.data.frame(fam_rel, check.names = FALSE) %>%
+    mutate(Sample = rownames(fam_rel)) %>%
+    pivot_longer(-Sample, names_to = "Family", values_to = "RelAbund") %>%
+    mutate(SampleNum = as.integer(sub("^([0-9]+).*","\\1", Sample)),
+           Group = case_when(
+             !is.na(SampleNum) & SampleNum %in% control_ids ~ "Control",
+             !is.na(SampleNum) & SampleNum %in% jzl_ids     ~ "JZL",
+             TRUE ~ NA_character_
+           )) %>%
+    filter(!is.na(Group))
+  # if results_table missing, create a quick one (abs diff)
+  results_table <- df_long %>%
+    group_by(Family, Group) %>%
+    summarize(mean_abund = mean(RelAbund, na.rm=TRUE), .groups = "drop") %>%
+    pivot_wider(names_from = Group, values_from = mean_abund, values_fill = 0) %>%
+    rename(mean_Control = Control, mean_JZL = JZL) %>%
+    mutate(abs_diff = abs(mean_JZL - mean_Control)) %>%
+    arrange(desc(abs_diff))
+}
+
+# 1) ensure results_table has Family and mean_Control/mean_JZL or abs_diff
+if(!("Family" %in% colnames(results_table))) stop("results_table missing Family column.")
+if(!("mean_Control" %in% colnames(results_table) && "mean_JZL" %in% colnames(results_table))) {
+  if("abs_diff" %in% colnames(results_table)) {
+    message("results_table lacks explicit mean_Control/mean_JZL but has abs_diff; will use results_table to pick top families and compute group stats from df_long.")
+  } else {
+    stop("results_table needs mean_Control & mean_JZL or abs_diff. Recreate results_table using the family diff script.")
+  }
+}
+
+# 2) pick top families by abs difference (compute abs_diff if needed)
+if(!("abs_diff" %in% colnames(results_table))) {
+  results_table <- results_table %>% mutate(abs_diff = abs(mean_JZL - mean_Control))
+}
+top_fams <- results_table %>% arrange(desc(abs_diff)) %>% slice_head(n = top_n) %>% pull(Family)
+
+# 3) prepare sample-level family table (df_long) if not present
+if(!exists("df_long")) {
+  # rebuild from seqtab_taxnamed_ordered (same as above)
+  if(!exists("seqtab_taxnamed_ordered")) stop("seqtab_taxnamed_ordered not found; cannot build sample-level data.")
+  extract_family <- function(taxstring) {
+    parts <- unlist(strsplit(as.character(taxstring), ";"))
+    parts <- trimws(parts)
+    if(length(parts) >= 5 && nzchar(parts[5])) return(parts[5])
+    parts_nonempty <- parts[nzchar(parts)]
+    if(length(parts_nonempty) >= 1) return(tail(parts_nonempty, 1))
+    return("Unclassified")
+  }
+  fams <- vapply(colnames(seqtab_taxnamed_ordered), extract_family, FUN.VALUE = character(1), USE.NAMES = FALSE)
+  mat <- as.matrix(seqtab_taxnamed_ordered)
+  mat_t <- t(mat); rownames(mat_t) <- fams
+  fam_counts <- t(rowsum(mat_t, group = rownames(mat_t)))
+  fam_rel <- sweep(fam_counts, 1, rowSums(fam_counts), FUN = "/")
+  df_long <- as.data.frame(fam_rel, check.names = FALSE) %>%
+    mutate(Sample = rownames(fam_rel)) %>%
+    pivot_longer(-Sample, names_to = "Family", values_to = "RelAbund") %>%
+    mutate(SampleNum = as.integer(sub("^([0-9]+).*","\\1", Sample)),
+           Group = case_when(
+             !is.na(SampleNum) & SampleNum %in% control_ids ~ "Control",
+             !is.na(SampleNum) & SampleNum %in% jzl_ids     ~ "JZL",
+             TRUE ~ NA_character_
+           )) %>%
+    filter(!is.na(Group))
+}
+
+# 4) compute group summary stats (mean, sd, n) for selected top families
+summary_df <- df_long %>%
+  filter(Family %in% top_fams) %>%
+  group_by(Family, Group) %>%
+  summarise(mean_abund = mean(RelAbund, na.rm = TRUE),
+            sd_abund = sd(RelAbund, na.rm = TRUE),
+            n = sum(!is.na(RelAbund)),
+            .groups = "drop")
+
+# 5) order families so largest abs_diff at top
+family_order <- results_table %>% filter(Family %in% top_fams) %>% arrange(desc(abs_diff)) %>% pull(Family)
+family_order <- rev(family_order)  # reverse so top appears at top of plot
+summary_df$Family <- factor(summary_df$Family, levels = family_order)
+summary_df$Group  <- factor(summary_df$Group, levels = c("Control","JZL"))
+
+# 6) sample points data
+plot_pts <- df_long %>%
+  filter(Family %in% top_fams) %>%
+  mutate(Family = factor(Family, levels = family_order),
+         RelAbund = as.numeric(RelAbund))
+
+# 7) build plot: bars = mean_abund, whisker = mean+sd, points aligned (no horizontal jitter), percent x axis
+p_diff_family <- ggplot() +
+  geom_col(data = summary_df,
+           aes(x = mean_abund, y = Family, fill = Group),
+           position = position_dodge(width = dodge_width),
+           width = 0.6,
+           color = "black", size = 0.25) +
+  geom_errorbarh(data = summary_df,
+                 aes(y = Family, xmin = mean_abund, xmax = mean_abund + sd_abund, group = Group),
+                 position = position_dodge(width = dodge_width),
+                 height = 0.25,
+                 color = "black",
+                 size = 0.3) +
+  geom_point(data = plot_pts,
+             aes(x = RelAbund, y = Family, color = Group),
+             position = position_jitterdodge(jitter.width = 0, dodge.width = dodge_width, jitter.height = 0.12),
+             size = 2, alpha = 0.95) +
+  scale_fill_manual(values = fill_cols) +
+  scale_color_manual(values = point_cols) +
+  labs(title = paste0("Top ", length(top_fams), " families by absolute difference (Control vs JZL)"),
+       x = "Relative abundance (%)", y = NULL) +
+  theme_bw(base_size = 13) +
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.minor = element_blank(),
+        plot.title = element_text(hjust = 0.5),
+        legend.position = "right") +
+  scale_x_continuous(labels = percent_format(accuracy = 0.01),
+                     limits = c(0, NA),
+                     expand = expansion(mult = c(0, 0.05)))
+
+# 8) print and return
+print(p_diff_family)
+# done — p_diff_family is the ggplot object, results_table already contains the stats
+
+# Optional: save
+ggsave("family_top20_diff_plot.png", p_diff_family, width = 9, height = 7, dpi = 600)
+
+
+# -------------------- Option A: Linear percent axis (zeros = 0) --------------------
+library(dplyr); library(ggplot2); library(scales)
+
+# Inputs required: summary_df and plot_pts as earlier, with RelAbund in proportions (0..1)
+# summary_df: Family, Group, mean_abund, sd_abund
+# plot_pts: Sample-level rows with RelAbund (0..1), Family, Group
+
+# ----------------------------------------------------------------------------------------------------
+
+# ------------------------------------------------------------------------------------------------
+
+
+
+#log10 version
+# params
+pseudocount <- 1e-6
+fill_cols  <- c("Control"="grey60","JZL"="tomato3")
+point_cols <- c("Control"="grey20","JZL"="red3")
+dodge_width <- 0.8
+top_n <- 20
+min_log_floor <- -6   # floor the minimum exponent to avoid huge shifts (10^-6 = 0.000001)
+
+# Precondition: summary_df and plot_pts exist
+if(!exists("summary_df") || !exists("plot_pts")) stop("summary_df and plot_pts must exist.")
+
+# 1) compute log10 positions (positive with pseudocount)
+summary_df <- summary_df %>%
+  mutate(mean_pos = pmax(mean_abund, 0) + pseudocount,
+         mean_plus_sd_pos = pmax(mean_abund + sd_abund, 0) + pseudocount,
+         mean_log10 = log10(mean_pos),
+         mean_plus_sd_log10 = log10(mean_plus_sd_pos))
+
+plot_pts <- plot_pts %>%
+  mutate(RelAbund_pos = pmax(RelAbund, 0) + pseudocount,
+         RelAbund_log10 = log10(RelAbund_pos))
+
+# 2) compute min/max log but cap min to floor
+raw_min_log <- floor(min(c(plot_pts$RelAbund_log10, summary_df$mean_log10, summary_df$mean_plus_sd_log10), na.rm = TRUE))
+raw_max_log <- ceiling(max(c(plot_pts$RelAbund_log10, summary_df$mean_log10, summary_df$mean_plus_sd_log10), na.rm = TRUE))
+min_log <- max(raw_min_log, min_log_floor)
+max_log <- raw_max_log
+if(!is.finite(min_log)) min_log <- min_log_floor
+if(!is.finite(max_log)) max_log <- 0
+
+# 3) shift so plotted values >= 0
+summary_df <- summary_df %>%
+  mutate(mean_plot = mean_log10 - min_log,
+         mean_plus_sd_plot = mean_plus_sd_log10 - min_log)
+
+plot_pts <- plot_pts %>%
+  mutate(RelAbund_plot = RelAbund_log10 - min_log)
+
+# 4) prepare top family ordering (largest abs_diff on top)
+if(exists("results_table") && "abs_diff" %in% colnames(results_table)) {
+  fams <- results_table %>% arrange(desc(abs_diff)) %>% slice_head(n = top_n) %>% pull(Family)
+} else {
+  fams <- summary_df %>% group_by(Family) %>% summarise(m = mean(mean_abund, na.rm=TRUE), .groups="drop") %>%
+    arrange(desc(m)) %>% slice_head(n = top_n) %>% pull(Family)
+}
+fams <- fams[fams %in% unique(summary_df$Family)]
+family_levels_for_plot <- rev(fams)
+summary_df$Family <- factor(summary_df$Family, levels = family_levels_for_plot)
+plot_pts$Family <- factor(plot_pts$Family, levels = family_levels_for_plot)
+
+# 5) tick positions (shifted) and labels (percent from original power-of-ten)
+tick_logs <- seq(min_log, max_log, by = 1)
+tick_positions <- tick_logs - min_log
+tick_labels <- percent(10^tick_logs, accuracy = 0.01)
+
+# 6) plot
+p_shifted_log_cap <- ggplot() +
+  geom_col(data = summary_df,
+           aes(x = mean_plot, y = Family, fill = Group),
+           position = position_dodge(width = dodge_width),
+           width = 0.6,
+           color = "black", size = 0.25) +
+  geom_errorbarh(data = summary_df,
+                 aes(y = Family, xmin = mean_plot, xmax = mean_plus_sd_plot, group = Group),
+                 position = position_dodge(width = dodge_width),
+                 height = 0.25, color = "black", size = 0.3) +
+  geom_point(data = plot_pts,
+             aes(x = RelAbund_plot, y = Family, color = Group),
+             position = position_jitterdodge(jitter.width = 0, dodge.width = dodge_width, jitter.height = 0.12),
+             size = 2, alpha = 0.95) +
+  scale_fill_manual(values = fill_cols) +
+  scale_color_manual(values = point_cols) +
+  theme_bw(base_size = 13) +
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.minor = element_blank(),
+        plot.title = element_text(hjust = 0.5),
+        legend.position = "right") +
+  labs(title = paste0("Top ", length(family_levels_for_plot),
+                      " families by absolute difference (log10 axis, capped floor)"),
+       x = paste0("Relative abundance (log10 scale, floor 10^", min_log, "); labels are percent"),
+       y = NULL) +
+  scale_x_continuous(breaks = tick_positions, labels = tick_labels,
+                     limits = c(0, max(tick_positions) * 1.05),
+                     expand = expansion(mult = c(0, 0.02))) +
+  coord_cartesian(clip = "off")
+
+print(p_shifted_log_cap)
+# ---------------------------------------------------------------------------------------
+
+# optional save:
+ggsave("family_top20_diff_plot_shifted_log10_left_to_right.png", p_shifted_log, width = 9, height = 7, dpi = 600)
+
+
+
+
+
+
+
+
+
+
+# done — p_diff_family is the ggplot object, results_table already contains the stats
+
+
+# Optional: save
+# ggsave("family_top20_diff_plot.png", p_diff_family, width = 9, height = 7, dpi = 600)
+
+
+
+
+
+
+
+
+
+
+
+# ----------------- Family diff table + top-N difference plot -----------------
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(scales)
+library(stats)
+
+# ---------- USER OPTIONS ----------
+control_ids <- 1:18        # numeric sample IDs for Control
+jzl_ids     <- 19:24       # numeric sample IDs for JZL
+pseudocount <- 1e-6        # tiny value to avoid log(0)
+nperm_fallback <- 5000     # perm replicates when variance = 0
+top_n <- 20                # how many top families to plot (by abs_diff)
+use_log10_x <- FALSE       # TRUE -> plot x axis on log10 scale (still shows percent labels)
+# colors
+fill_cols  <- c("Control" = "grey60", "JZL" = "tomato3")
+point_cols <- c("Control" = "grey20", "JZL" = "red3")
+# dodge settings for alignment
+dodge_width <- 0.8
+# ------------------------------------------------------------------------------
+
+if(!exists("seqtab_taxnamed_ordered")) stop("seqtab_taxnamed_ordered not found")
+
+# 1) Extract Family from full taxonomy string
+extract_family <- function(taxstring) {
+  parts <- unlist(strsplit(as.character(taxstring), ";"))
+  parts <- trimws(parts)
+  if(length(parts) >= 5 && nzchar(parts[5])) return(parts[5])
+  parts_nonempty <- parts[nzchar(parts)]
+  if(length(parts_nonempty) >= 1) return(tail(parts_nonempty, 1))
+  return("Unclassified")
+}
+tax_strings <- colnames(seqtab_taxnamed_ordered)
+families <- vapply(tax_strings, extract_family, FUN.VALUE = character(1), USE.NAMES = FALSE)
+
+# 2) Collapse ASVs to Family (sum counts for columns sharing a family)
+mat <- as.matrix(seqtab_taxnamed_ordered)   # samples x ASV-columns
+mat_t <- t(mat)                             # rows = ASV, cols = samples
+rownames(mat_t) <- families
+family_rowsum <- rowsum(mat_t, group = rownames(mat_t))  # rows = unique families
+fam_counts <- t(family_rowsum)               # samples x family
+
+# 3) Relative abundance per sample
+sample_totals <- rowSums(fam_counts)
+if(any(sample_totals == 0)) warning("Some samples have zero total counts at family level; relative abundance will be NaN for those samples.")
+fam_rel <- sweep(fam_counts, 1, sample_totals, FUN = "/")  # proportions 0..1
+
+# 4) Long table and Group assignment
+df_long <- as.data.frame(fam_rel, check.names = FALSE) %>%
+  mutate(Sample = rownames(fam_rel)) %>%
+  pivot_longer(-Sample, names_to = "Family", values_to = "RelAbund") %>%
+  mutate(SampleNum = as.integer(sub("^([0-9]+).*","\\1", Sample)),
+         Group = case_when(
+           !is.na(SampleNum) & SampleNum %in% control_ids ~ "Control",
+           !is.na(SampleNum) & SampleNum %in% jzl_ids     ~ "JZL",
+           TRUE ~ NA_character_
+         )) %>%
+  filter(!is.na(Group))
+
+# 5) log2 transform (for testing)
+df_long <- df_long %>% mutate(Log2Rel = log2(RelAbund + pseudocount))
+
+# 6) permutation fallback function
+perm_test_mean_diff <- function(x, g, nperm = 5000) {
+  obs <- abs(mean(x[g == "JZL"], na.rm = TRUE) - mean(x[g == "Control"], na.rm = TRUE))
+  perms <- replicate(nperm, {
+    gp <- sample(g)
+    abs(mean(x[gp == "JZL"], na.rm = TRUE) - mean(x[gp == "Control"], na.rm = TRUE))
+  })
+  (sum(perms >= obs, na.rm = TRUE) + 1) / (nperm + 1)
+}
+
+# 7) Per-family summary + tests
+family_list <- sort(unique(df_long$Family))
+res_list <- lapply(family_list, function(fam) {
+  tmp <- df_long %>% filter(Family == fam)
+  mean_control <- mean(tmp$RelAbund[tmp$Group == "Control"], na.rm = TRUE)
+  mean_jzl     <- mean(tmp$RelAbund[tmp$Group == "JZL"], na.rm = TRUE)
+  abs_diff     <- abs(mean_control - mean_jzl)
+  log2fc       <- log2((mean_jzl + pseudocount) / (mean_control + pseudocount))
+  vals_control <- tmp$Log2Rel[tmp$Group == "Control"]
+  vals_jzl     <- tmp$Log2Rel[tmp$Group == "JZL"]
+  n_control <- sum(!is.na(vals_control)); n_jzl <- sum(!is.na(vals_jzl))
+  p_val <- NA_real_; test_used <- NA_character_; note <- NA_character_
+  if(n_control >= 2 && n_jzl >= 2) {
+    vC <- var(vals_control, na.rm = TRUE); vJ <- var(vals_jzl, na.rm = TRUE)
+    if(!is.na(vC) && !is.na(vJ) && vC > 0 && vJ > 0) {
+      t_res <- t.test(vals_jzl, vals_control, alternative = "two.sided", var.equal = FALSE)
+      p_val <- t_res$p.value; test_used <- "Welch t-test"
+    } else {
+      p_val <- perm_test_mean_diff(tmp$Log2Rel, tmp$Group, nperm = nperm_fallback)
+      test_used <- "permutation (mean diff)"; note <- "zero variance fallback"
+    }
+  } else {
+    note <- paste0("Insufficient samples: C=", n_control, ", J=", n_jzl)
+  }
+  data.frame(Family = fam,
+             mean_Control = mean_control,
+             mean_JZL = mean_jzl,
+             abs_diff = abs_diff,
+             log2FC = log2fc,
+             p_value = p_val,
+             test_used = test_used,
+             note = note,
+             stringsAsFactors = FALSE)
+})
+res_df <- bind_rows(res_list)
+
+# 8) FDR correction
+results_table <- res_df %>%
+  mutate(FDR = p.adjust(p_value, method = "fdr")) %>%
+  arrange(desc(abs_diff))   # keep table sorted by effect size by default
+
+# 9) select top N families by absolute difference
+top_families <- results_table %>% slice_head(n = top_n) %>% pull(Family)
+
+# 10) build plot data (means + sd for bars; sample points aligned)
+summary_df <- df_long %>%
+  filter(Family %in% top_families) %>%
+  group_by(Family, Group) %>%
+  summarise(mean_abund = mean(RelAbund, na.rm = TRUE),
+            sd_abund = sd(RelAbund, na.rm = TRUE),
+            n = sum(!is.na(RelAbund)),
+            .groups = "drop")
+
+# ensure factor ordering: largest abs_diff on top
+family_order <- results_table %>% filter(Family %in% top_families) %>% arrange(desc(abs_diff)) %>% pull(Family)
+family_order <- rev(family_order)  # reverse so top shows at top
+summary_df$Family <- factor(summary_df$Family, levels = family_order)
+summary_df$Group <- factor(summary_df$Group, levels = c("Control","JZL"))
+
+plot_pts <- df_long %>%
+  filter(Family %in% top_families) %>%
+  mutate(Family = factor(Family, levels = family_order),
+         RelAbund_p = RelAbund + pseudocount,     # for optional log transform
+         Log10Rel = log10(RelAbund_p))
+
+# 11) build difference plot: mean bars (geom_col) + thin bar mean+sd (geom_errorbarh) + points aligned
+# ---------- FINAL FIXED PLOT: no dots < 0, left→right, same colors ----------
+p_diff <- ggplot() +
+  # solid bars = group mean abundance
+  geom_col(data = summary_df,
+           aes(x = mean_abund, y = Family, fill = Group),
+           position = position_dodge(width = dodge_width),
+           width = 0.6,
+           color = "black", size = 0.25) +
+  # thin horizontal whisker = mean + SD
+  geom_errorbarh(data = summary_df,
+                 aes(y = Family,
+                     xmin = mean_abund,
+                     xmax = mean_abund + sd_abund,
+                     group = Group),
+                 position = position_dodge(width = dodge_width),
+                 height = 0.25,
+                 color = "black",
+                 size = 0.3) +
+  # sample dots — perfectly aligned on bars (no horizontal jitter)
+  geom_point(data = plot_pts,
+             aes(x = RelAbund, y = Family, color = Group),
+             position = position_jitterdodge(jitter.width = 0,   # no horizontal jitter
+                                             jitter.height = 0.12,
+                                             dodge.width = dodge_width),
+             size = 2, alpha = 0.9) +
+  scale_fill_manual(values = c("Control" = "grey60", "JZL" = "tomato3")) +
+  scale_color_manual(values = c("Control" = "grey20", "JZL" = "red3")) +
+  labs(title = paste0("Top ", length(top_families), " families by absolute difference (Control vs JZL)"),
+       x = "Relative abundance (%)", y = NULL) +
+  theme_bw(base_size = 13) +
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.minor = element_blank(),
+        plot.title = element_text(hjust = 0.5),
+        legend.position = "right") +
+  # x-axis forced to start at 0; show as percent
+  scale_x_continuous(
+    trans = scales::log10_trans(),
+    labels = function(x) scales::percent(x),
+    breaks = 10^seq(-5, -1, by = 1),
+    limits = c(pseudocount, NA),
+    expand = expansion(mult = c(0, 0.05))
+  )
+
+
+
+print(p_diff)
+
+# 12) optional: if user wants log10 x-axis (still showing percent labels)
+if(use_log10_x) {
+  p_diff <- p_diff +
+    scale_x_continuous(trans = "log10",
+                       labels = function(x) scales::percent(x),
+                       breaks = scales::trans_breaks("log10", function(x) 10^x)(c(-5,-4,-3,-2,-1,0)))
+} else {
+  p_diff <- p_diff + scale_x_continuous(labels = percent_format(accuracy = 0.01))
+}
+
+# 13) Print quick diagnostics and objects
+message("Top families plotted (by abs_diff):")
+print(top_families)
+message("Showing first 12 rows of results_table:")
+print(head(results_table, 12))
+
+# return objects (assign to variables in your environment)
+results_table <- results_table
+p_diff <- p_diff
+
+# To save:
+# ggsave("family_topN_diff_plot.png", p_diff, width = 8, height = 6, dpi = 600)
+# write.csv(results_table, "family_diff_results.csv", row.names = FALSE)
+
+# End of block
+
+
+
+
+
+
+
+
 
 #Now we are going to try to make a plot with the differences between groups
 #I want to find a way to pull out those families with big differences between groups, no matter the abundance.
