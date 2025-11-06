@@ -1,5 +1,6 @@
-
+#M317-318 
 #Nayeli Duckworth 
+#11/5/25
 
 install.packages("tidyverse")
 if (!requireNamespace("BiocManager", quietly = TRUE))
@@ -161,7 +162,7 @@ rownames(seqtab.nochim) <- sub("_F_filt\\.fastq\\.gz$|_R1_001\\.fastq\\.gz$|_R2_
                                rownames(seqtab.nochim))
 
 # ---- REMOVE samples 23 and 40 from both objects ----
-remove_ids <- c("23", "40")
+remove_ids <- c("18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34")
 map_raw <- map_raw[!rownames(map_raw) %in% remove_ids, , drop = FALSE]
 seqtab.nochim <- seqtab.nochim[!rownames(seqtab.nochim) %in% remove_ids, , drop = FALSE]
 
@@ -225,16 +226,6 @@ rich_df <- phyloseq::estimate_richness(ps, measures = c("Shannon", "Simpson"))
 rich_df$Sample <- rownames(rich_df)
 
 
-# ensure a single Sample column (add only if missing)
-if(!"Sample" %in% colnames(rich_df)) {
-  rich_df$Sample <- rownames(rich_df)
-} else {
-  # if Sample exists, ensure there's no duplicate column names
-  if(sum(colnames(rich_df) == "Sample") > 1) {
-    stop("rich_df already contains multiple 'Sample' columns — please inspect rich_df column names.")
-  }
-}
-
 # build sample metadata frame robustly and ensure single Sample column
 sdat <- as.data.frame(sample_data(ps))
 if(!"Sample" %in% colnames(sdat)) sdat$Sample <- rownames(sdat)
@@ -245,11 +236,6 @@ plot_df <- rich_df %>%
   select(Sample, any_of(c("Shannon", "Simpson"))) %>%   # pick only Sample + metrics (avoid duplicating other cols)
   pivot_longer(cols = c("Shannon", "Simpson"), names_to = "Metric", values_to = "Value") %>%
   left_join(sdat, by = "Sample")
-
-# quick sanity checks
-if(any(duplicated(plot_df$Sample))) message("Note: plot_df contains duplicated Sample rows (expected after pivot_longer across metrics).")
-if(!"Group" %in% colnames(plot_df)) stop("After join, 'Group' column is missing from plot_df. Check sample_data(ps).")
-
 
 # ensure Group is a factor with desired order
 plot_df$Group <- factor(plot_df$Group, levels = c("Pre", "Vehicle", "JZL", "JZLCB1"))
@@ -305,19 +291,6 @@ alpha_df <- estimate_richness(ps, measures = c("Shannon", "Simpson"))
 alpha_df$Sample <- rownames(alpha_df)
 meta_df <- as.data.frame(sample_data(ps)); meta_df$Sample <- rownames(meta_df)
 alpha_df <- left_join(alpha_df, meta_df, by = "Sample")
-
-# 2) ensure Group present: if not or contains NAs try to construct from SampleNum prefix
-if(!"Group" %in% colnames(alpha_df) || any(is.na(alpha_df$Group))) {
-  alpha_df <- alpha_df %>%
-    mutate(SampleNum = as.integer(sub("^([0-9]+).*","\\1", Sample)),
-           Group = case_when(
-             !is.na(SampleNum) & SampleNum %in% pre_ids  ~ "Pre",
-             !is.na(SampleNum) & SampleNum %in% vehicle_ids ~ "Vehicle",
-             !is.na(SampleNum) & SampleNum %in% jzl_ids ~ "JZL",
-             !is.na(SampleNum) & SampleNum %in% jzlcb1_ids ~ "JZLCB1",
-             TRUE ~ as.character(Group)
-           ))
-}
 
 alpha_df$Group <- factor(alpha_df$Group, levels = group_levels)
 alpha_df <- alpha_df %>% filter(!is.na(Group))
@@ -872,8 +845,11 @@ print(p)
 ggsave("Top20Abundance_4Group.png", p, width = 8, height = 10, dpi = 600, bg = 'white')
 #ggsave("Top20Abundance_4Group_OutliersRemoved.png", p, width = 8, height = 10, dpi = 600, bg = 'white')
 
+#write.csv(fam_counts, "fam_counts.csv", row.names = TRUE)
+#write.csv(seqtab_taxnamed_ordered, "seqtab_taxnamed_ordered.csv", row.names = TRUE)
 
-#Next: Doing those difference stats 
+#Next: Doing those difference stats at family level
+#First Comparison between Vehicle (35-39)vs JZL(40-45)
 
 # ---------- USER SETTINGS (Vehicle vs JZL comparison) ----------
 vehicle_ids <- 35:39      # numeric sample IDs that define Vehicle group
@@ -989,5 +965,247 @@ message("Top results (first 12 rows):")
 print(head(family_results_table, 12))
 write.csv(family_results_table, "family_vehicle_vs_jzl_diff_results_ttest_permutation.csv", row.names = FALSE)
 #write.csv(family_results_table, "family_vehicle_vs_jzl_diff_results_ttest_permutation_outliers_removed.csv", row.names = FALSE)
+
+
+#Second Comparison between Veh (35-39)vs JZLCB1 (46-51)
+
+# ---------- USER SETTINGS (Vehicle vs JZLCB1 comparison) ----------
+vehicle_ids <- 35:39      # numeric sample IDs that define Vehicle group
+jzlcb1_ids     <- 46:51      # numeric sample IDs that define JZL+CB1 group
+pseudocount <- 1e-6       # tiny value to avoid log(0)
+nperm_fallback <- 5000    # permutation replicates when variance = 0
+seed_for_perm <- 2025
+# -----------------------------------------------------------------------------------------------
+
+if(!exists("seqtab_taxnamed_ordered")) stop("seqtab_taxnamed_ordered not found in the environment.")
+
+
+# 2) Relative abundance per sample (samples x family)
+sample_totals <- rowSums(fam_counts)
+if(any(sample_totals == 0)) warning("Some samples have zero total counts at family level; relative abundance will be NaN for those rows.")
+fam_rel <- sweep(fam_counts, 1, sample_totals, FUN = "/")  # proportions 0..1
+
+# 3) Log2 transform (for tests)
+log_rel <- log2(fam_rel + pseudocount)
+
+# 4) Build long dataframe and assign Group from numeric sample IDs
+df_long <- as.data.frame(fam_rel, check.names = FALSE) %>%
+  mutate(Sample = rownames(fam_rel)) %>%
+  pivot_longer(cols = -Sample, names_to = "Family", values_to = "RelAbund")
+
+log_long <- as.data.frame(log_rel, check.names = FALSE) %>%
+  mutate(Sample = rownames(log_rel)) %>%
+  pivot_longer(cols = -Sample, names_to = "Family", values_to = "Log2Rel")
+
+df <- left_join(df_long, log_long, by = c("Sample", "Family"))
+
+df <- df %>%
+  mutate(SampleNum = as.integer(sub("^([0-9]+).*","\\1", Sample)),
+         Group = case_when(
+           !is.na(SampleNum) & SampleNum %in% vehicle_ids ~ "Vehicle",
+           !is.na(SampleNum) & SampleNum %in% jzlcb1_ids     ~ "JZLCB1",
+           TRUE ~ NA_character_
+         )) %>%
+  filter(!is.na(Group))
+
+# 5) permutation helper (two-sided absolute mean-diff) comparing JZLCB1 vs Vehicle
+perm_test_mean_diff <- function(x, g, nperm = 5000, seed = NULL) {
+  if(!is.null(seed)) set.seed(seed)
+  obs_diff <- abs(mean(x[g == "JZLCB1"], na.rm = TRUE) - mean(x[g == "Vehicle"], na.rm = TRUE))
+  perm_diffs <- replicate(nperm, {
+    g_perm <- sample(g)
+    abs(mean(x[g_perm == "JZLCB1"], na.rm = TRUE) - mean(x[g_perm == "Vehicle"], na.rm = TRUE))
+  })
+  (sum(perm_diffs >= obs_diff, na.rm = TRUE) + 1) / (nperm + 1)
+}
+
+# 6) iterate families and run tests
+family_list <- sort(unique(df$Family))
+
+res_list <- lapply(family_list, function(fam) {
+  tmp <- df %>% filter(Family == fam)
+  mean_vehicle <- mean(tmp$RelAbund[tmp$Group == "Vehicle"], na.rm = TRUE)
+  mean_jzlcb1     <- mean(tmp$RelAbund[tmp$Group == "JZLCB1"], na.rm = TRUE)
+  log2fc <- log2((mean_jzlcb1 + pseudocount) / (mean_vehicle + pseudocount))
+  
+  vals_vehicle <- tmp$Log2Rel[tmp$Group == "Vehicle"]
+  vals_jzlcb1     <- tmp$Log2Rel[tmp$Group == "JZLCB1"]
+  
+  n_vehicle <- sum(!is.na(vals_vehicle))
+  n_jzlcb1     <- sum(!is.na(vals_jzlcb1))
+  
+  p_val <- NA_real_
+  test_used <- NA_character_
+  note <- NA_character_
+  
+  # require at least 2 observations per group to test
+  if(n_vehicle >= 2 && n_jzlcb1 >= 2) {
+    var_vehicle <- stats::var(vals_vehicle, na.rm = TRUE)
+    var_jzlcb1     <- stats::var(vals_jzlcb1, na.rm = TRUE)
+    
+    if(!is.na(var_vehicle) && !is.na(var_jzlcb1) && var_vehicle > 0 && var_jzlcb1 > 0) {
+      # both groups have variance -> Welch t-test
+      t_res <- t.test(vals_jzlcb1, vals_vehicle, alternative = "two.sided", var.equal = FALSE)
+      p_val <- t_res$p.value
+      test_used <- "Welch t-test"
+    } else {
+      # one or both groups constant -> permutation fallback
+      p_val <- perm_test_mean_diff(x = tmp$Log2Rel, g = tmp$Group, nperm = nperm_fallback, seed = seed_for_perm)
+      test_used <- "permutation (mean diff)"
+      note <- "Variance zero in one or both groups; used permutation fallback"
+    }
+  } else {
+    note <- paste0("Insufficient samples: Vehicle n=", n_vehicle, ", JZLCB1 n=", n_jzlcb1)
+  }
+  
+  data.frame(
+    Family = fam,
+    mean_Vehicle = mean_vehicle,
+    mean_JZLCB1 = mean_jzlcb1,
+    log2FC = log2fc,
+    p_value = p_val,
+    test_used = test_used,
+    note = note,
+    stringsAsFactors = FALSE
+  )
+})
+
+res_df <- bind_rows(res_list)
+
+# 7) multiple testing correction and ordering
+res_df <- res_df %>% mutate(FDR = p.adjust(p_value, method = "fdr")) %>% arrange(FDR)
+
+# 8) final results table
+family_results_table <- res_df %>% select(Family, mean_Vehicle, mean_JZLCB1, log2FC, p_value, FDR, test_used, note)
+
+# 9) quick look and save
+message("Top results (first 12 rows):")
+print(head(family_results_table, 12))
+write.csv(family_results_table, "family_vehicle_vs_jzlcb1_diff_results_ttest_permutation.csv", row.names = FALSE)
+
+
+
+
+
+
+
+
+
+
+#Third Comparison between JZL (40-45)vs JZLCB1(46-51)
+# ---------- USER SETTINGS (Vehicle vs JZL comparison) ----------
+jzl_ids     <- 40:45      # numeric sample IDs that define Vehicle group
+jzlcb1_ids     <- 46:51      # numeric sample IDs that define JZL+CB1 group
+pseudocount <- 1e-6       # tiny value to avoid log(0)
+nperm_fallback <- 5000    # permutation replicates when variance = 0
+seed_for_perm <- 2025
+# -----------------------------------------------------------------------------------------------
+
+if(!exists("seqtab_taxnamed_ordered")) stop("seqtab_taxnamed_ordered not found in the environment.")
+
+
+# 2) Relative abundance per sample (samples x family)
+sample_totals <- rowSums(fam_counts)
+if(any(sample_totals == 0)) warning("Some samples have zero total counts at family level; relative abundance will be NaN for those rows.")
+fam_rel <- sweep(fam_counts, 1, sample_totals, FUN = "/")  # proportions 0..1
+
+# 3) Log2 transform (for tests)
+log_rel <- log2(fam_rel + pseudocount)
+
+# 4) Build long dataframe and assign Group from numeric sample IDs
+df_long <- as.data.frame(fam_rel, check.names = FALSE) %>%
+  mutate(Sample = rownames(fam_rel)) %>%
+  pivot_longer(cols = -Sample, names_to = "Family", values_to = "RelAbund")
+
+log_long <- as.data.frame(log_rel, check.names = FALSE) %>%
+  mutate(Sample = rownames(log_rel)) %>%
+  pivot_longer(cols = -Sample, names_to = "Family", values_to = "Log2Rel")
+
+df <- left_join(df_long, log_long, by = c("Sample", "Family"))
+
+df <- df %>%
+  mutate(SampleNum = as.integer(sub("^([0-9]+).*","\\1", Sample)),
+         Group = case_when(
+           !is.na(SampleNum) & SampleNum %in% jzl_ids ~ "JZL",
+           !is.na(SampleNum) & SampleNum %in% jzlcb1_ids     ~ "JZLCB1",
+           TRUE ~ NA_character_
+         )) %>%
+  filter(!is.na(Group))
+
+# 5) permutation helper (two-sided absolute mean-diff) comparing JZLCB1 vs Vehicle
+perm_test_mean_diff <- function(x, g, nperm = 5000, seed = NULL) {
+  if(!is.null(seed)) set.seed(seed)
+  obs_diff <- abs(mean(x[g == "JZLCB1"], na.rm = TRUE) - mean(x[g == "JZL"], na.rm = TRUE))
+  perm_diffs <- replicate(nperm, {
+    g_perm <- sample(g)
+    abs(mean(x[g_perm == "JZLCB1"], na.rm = TRUE) - mean(x[g_perm == "JZL"], na.rm = TRUE))
+  })
+  (sum(perm_diffs >= obs_diff, na.rm = TRUE) + 1) / (nperm + 1)
+}
+
+# 6) iterate families and run tests
+family_list <- sort(unique(df$Family))
+
+res_list <- lapply(family_list, function(fam) {
+  tmp <- df %>% filter(Family == fam)
+  mean_jzl <- mean(tmp$RelAbund[tmp$Group == "JZL"], na.rm = TRUE)
+  mean_jzlcb1     <- mean(tmp$RelAbund[tmp$Group == "JZLCB1"], na.rm = TRUE)
+  log2fc <- log2((mean_jzlcb1 + pseudocount) / (mean_jzl + pseudocount))
+  
+  vals_jzl <- tmp$Log2Rel[tmp$Group == "JZL"]
+  vals_jzlcb1     <- tmp$Log2Rel[tmp$Group == "JZLCB1"]
+  
+  n_jzl <- sum(!is.na(vals_jzl))
+  n_jzlcb1     <- sum(!is.na(vals_jzlcb1))
+  
+  p_val <- NA_real_
+  test_used <- NA_character_
+  note <- NA_character_
+  
+  # require at least 2 observations per group to test
+  if(n_jzl >= 2 && n_jzlcb1 >= 2) {
+    var_jzl <- stats::var(vals_jzl, na.rm = TRUE)
+    var_jzlcb1     <- stats::var(vals_jzlcb1, na.rm = TRUE)
+    
+    if(!is.na(var_jzl) && !is.na(var_jzlcb1) && var_jzl > 0 && var_jzlcb1 > 0) {
+      # both groups have variance -> Welch t-test
+      t_res <- t.test(vals_jzlcb1, vals_jzl, alternative = "two.sided", var.equal = FALSE)
+      p_val <- t_res$p.value
+      test_used <- "Welch t-test"
+    } else {
+      # one or both groups constant -> permutation fallback
+      p_val <- perm_test_mean_diff(x = tmp$Log2Rel, g = tmp$Group, nperm = nperm_fallback, seed = seed_for_perm)
+      test_used <- "permutation (mean diff)"
+      note <- "Variance zero in one or both groups; used permutation fallback"
+    }
+  } else {
+    note <- paste0("Insufficient samples: JZL n=", n_jzl, ", JZLCB1 n=", n_jzlcb1)
+  }
+  
+  data.frame(
+    Family = fam,
+    mean_JZL = mean_jzl,
+    mean_JZLCB1 = mean_jzlcb1,
+    log2FC = log2fc,
+    p_value = p_val,
+    test_used = test_used,
+    note = note,
+    stringsAsFactors = FALSE
+  )
+})
+
+res_df <- bind_rows(res_list)
+
+# 7) multiple testing correction and ordering
+res_df <- res_df %>% mutate(FDR = p.adjust(p_value, method = "fdr")) %>% arrange(FDR)
+
+# 8) final results table
+family_results_table <- res_df %>% select(Family, mean_JZL, mean_JZLCB1, log2FC, p_value, FDR, test_used, note)
+
+# 9) quick look and save
+message("Top results (first 12 rows):")
+print(head(family_results_table, 12))
+write.csv(family_results_table, "family_jzl_vs_jzlcb1_diff_results_ttest_permutation.csv", row.names = FALSE)
+
 
 
